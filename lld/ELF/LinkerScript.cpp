@@ -1357,10 +1357,16 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
       sec->size = alignTo(sec->size, capAlignment);
       uint64_t start = isTbss ? state->tbssAddr : dot;
       start = alignTo(start, capAlignment);
-      if (isTbss)
-          state->tbssAddr = start;
-      else
+      if (isTbss) {
+        state->tbssAddr = start;
+      } else {
+        // Reserve the padding in the memory region(s) too, otherwise the next
+        // output section placed in the same region starts at the unpadded end
+        // and overlaps this one.
+        if (sec->flags & SHF_ALLOC)
+          expandMemoryRegions(start - dot);
         dot = start;
+      }
     }
   }
   return addressChanged;
