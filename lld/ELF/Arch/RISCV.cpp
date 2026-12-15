@@ -1474,6 +1474,67 @@ bool RISCV::synthesizeAlign(uint64_t &dot, InputSection *sec) {
   return synthesizeAlignAux<ELF32LE>(dot, sec);
 }
 
+// Return (creating it if necessary) the GOT that holds captable entries for
+// out-of-range CGP-relative accesses from `sec`.
+//
+// For compartment links, and by default, the GOT is appended to the end of the
+// output section containing `sec`, so that it is within PCC bounds. The safety
+// of this depends on the fact that the CHERIoT compartment linkage model does
+// not permit any relative relocations across compartment boundaries. Otherwise
+// adding this section could potentially invalidate earlier relocations.
+//
+// For non-compartment (e.g. bare-metal) links, the linker script may instead
+// provide a `.got` output section, in which case the GOT is placed at the end
+// of it. This allows the GOT to live in memory that the startup code can write
+// capabilities to (e.g. tagged SRAM), when the code itself is in memory that it
+// cannot write to (e.g. execute-in-place flash). The output section must be
+// kept even if empty, for example with a symbol assignment, and the code must
+// run with a PCC whose bounds cover it.
+static GotSection *getCheriotCapTableGot(Ctx &ctx, InputSection &sec) {
+  OutputSection *osec = nullptr;
+  InputSectionDescription *isd = nullptr;
+
+  if (!ctx.arg.compartment) {
+    for (OutputSection *os : ctx.outputSections) {
+      if (os->name != ".got")
+        continue;
+      for (SectionCommand *cmd : os->commands)
+        if (auto *d = dyn_cast<InputSectionDescription>(cmd))
+          isd = d;
+      if (isd)
+        osec = os;
+      break;
+    }
+  }
+
+  if (!isd) {
+    osec = sec.getOutputSection();
+    for (SectionCommand *cmd : osec->commands) {
+      auto *d = dyn_cast<InputSectionDescription>(cmd);
+      if (d && llvm::is_contained(d->sections, &sec)) {
+        isd = d;
+        break;
+      }
+    }
+  }
+
+  if (!isd)
+    return nullptr;
+
+  // Reuse a captable GOT created by an earlier rewrite, but never the regular
+  // synthetic GOT, which has already been finalized.
+  auto *got = isd->sections.empty()
+                  ? nullptr
+                  : dyn_cast<GotSection>(isd->sections.back());
+  if (!got || got == ctx.in.got.get()) {
+    got = make<GotSection>(ctx);
+    ctx.inputSections.push_back(got);
+    isd->sections.push_back(got);
+    osec->commitSection(got);
+  }
+  return got;
+}
+
 void RISCV::finalizeRelax(int passes) const {
   llvm::TimeTraceScope timeScope("Finalize RISC-V relaxation");
   Log(ctx) << "relaxation passes: " << passes;
@@ -1571,47 +1632,31 @@ void RISCV::finalizeRelax(int passes) const {
               skip = 4;
               write32le(p, aux.writes[writesIdx++]);
 
-              for (auto *cmd : sec->getOutputSection()->commands) {
-                auto *isd = dyn_cast<InputSectionDescription>(cmd);
-                if (!isd)
-                  continue;
-                if (std::find(isd->sections.begin(), isd->sections.end(),
-                              sec) == isd->sections.end())
-                  continue;
-
-                // Create a GOT at the end of our OutputSection. The safety of
-                // this depends on the fact that the CHERIoT compartment linkage
-                // model does not permit any relative relocations across
-                // compartment boundaries. Otherwise adding this section could
-                // potentially invalidate earlier relocations.
-                auto *got = dyn_cast<GotSection>(isd->sections.back());
-                if (!got) {
-                  got = make<GotSection>(ctx);
-                  ctx.inputSections.push_back(got);
-                  isd->sections.push_back(got);
-                  sec->getOutputSection()->commitSection(got);
-                }
-
-                uint64_t gotOff = got->addEntry(*r.sym);
-                // FIXME: This is sketchy, but I don't know another solution.
-                got->finalizeContents();
-
-                // Construct the GOT entry for the symbol we need to access.
-                // FIXME: Deduplicate?
-                ctx.mainPart->capRelocs->addReloc(*got, gotOff, *r.sym, 0,
-                                                  R_ABS_CAP,
-                                                  *ctx.target->symbolicCapRel);
-                ctx.mainPart->capRelocs->finalizeContents();
-
-                // Construct an anonymous symbol pointing to the GOT
-                r.sym = addSyntheticLocal(ctx, "", STT_NOTYPE, 0, 0, *got);
-                r.sym->used = true;
-                r.addend = gotOff;
-                r.type = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
-                r.expr = R_PC;
-
+              GotSection *got = getCheriotCapTableGot(ctx, *sec);
+              if (!got) {
+                Err(ctx) << sec << ": cannot find a location for the CHERIoT "
+                         << "captable needed by an out-of-range "
+                         << "CGP-relative access to " << r.sym;
                 break;
               }
+
+              uint64_t gotOff = got->addEntry(*r.sym);
+              // FIXME: This is sketchy, but I don't know another solution.
+              got->finalizeContents();
+
+              // Construct the GOT entry for the symbol we need to access.
+              // FIXME: Deduplicate?
+              ctx.mainPart->capRelocs->addReloc(*got, gotOff, *r.sym, 0,
+                                                R_ABS_CAP,
+                                                *ctx.target->symbolicCapRel);
+              ctx.mainPart->capRelocs->finalizeContents();
+
+              // Construct an anonymous symbol pointing to the GOT
+              r.sym = addSyntheticLocal(ctx, "", STT_NOTYPE, 0, 0, *got);
+              r.sym->used = true;
+              r.addend = gotOff;
+              r.type = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
+              r.expr = R_PC;
             }
             break;
           case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I: {
