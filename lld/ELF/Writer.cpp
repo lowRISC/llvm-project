@@ -1999,6 +1999,14 @@ static void removeUnusedSyntheticSections(Ctx &ctx) {
         if (ctx.arg.emachine == EM_AARCH64 && ctx.arg.relrPackDynRelocs &&
             sec == ctx.mainPart->relaDyn.get())
           return false;
+        // On CHERIoT, relaxation in finalizeAddressDependentContent may turn
+        // out-of-range CGP-relative accesses into captable (GOT) loads, which
+        // add __cap_relocs entries to initialise the new GOT slots. Keep the
+        // section even if it is currently empty, otherwise those entries
+        // would be silently dropped.
+        if (ctx.arg.isCheriot && ctx.arg.relax && !ctx.arg.relocatable &&
+            sec->getParent() && sec == ctx.mainPart->capRelocs.get())
+          return false;
         unused.insert(sec);
         return true;
       });
