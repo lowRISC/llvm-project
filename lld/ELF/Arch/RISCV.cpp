@@ -575,16 +575,14 @@ void RISCV::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     int64_t hi = SignExtend64(val + 0x800, bits) >> 12;
     checkInt(ctx, loc, hi, 20, rel);
     if (isInt<20>(hi)) {
-      relocateNoSym(loc,
-                    ctx.arg.isCheriot
-                        ? INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI
-                        : R_RISCV_PCREL_HI20,
-                    val);
-      relocateNoSym(loc + 4,
-                    ctx.arg.isCheriot
-                        ? INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I
-                        : R_RISCV_PCREL_LO12_I,
-                    val);
+      RelType hiType = R_RISCV_PCREL_HI20;
+      RelType loType = R_RISCV_PCREL_LO12_I;
+      if (ctx.arg.isCheriot) {
+        hiType = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
+        loType = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I;
+      }
+      relocateNoSym(loc, hiType, val);
+      relocateNoSym(loc + 4, loType, val);
     }
     return;
   }
