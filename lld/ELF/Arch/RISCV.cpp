@@ -113,6 +113,16 @@ constexpr uint32_t INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI =
 constexpr uint32_t INTERNAL_RISCV_CHERIOT1_COMPARTMENT_DATA_HI_NOP =
     INTERNAL_RISCV_VENDOR_CHERIOT1 | 258;
 
+// Used internally for COMPARTMENT_LO_[I/S] relocations whose paired HI is a
+// CGP-relative COMPARTMENT_CODE_HI. Unlike COMPARTMENT_DATA_HI, that sequence
+// has no padding NOP to hold a CLC, so it can never be turned into a captable
+// load: if it is out of range of a single instruction it must stay as
+// AUICGP + LO. They are otherwise handled exactly like COMPARTMENT_LO_[I/S].
+constexpr uint32_t INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE =
+    INTERNAL_RISCV_VENDOR_CHERIOT1 | 259;
+constexpr uint32_t INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE =
+    INTERNAL_RISCV_VENDOR_CHERIOT1 | 260;
+
 static uint32_t getRISCVVendorRelMarker(StringRef rvVendor) {
   return StringSwitch<uint32_t>(rvVendor)
       .Case("QUALCOMM", INTERNAL_RISCV_VENDOR_QUALCOMM)
@@ -476,6 +486,8 @@ RelExpr RISCV::getRelExpr(const RelType type, const Symbol &s,
     return RE_CHERIOT1_COMPARTMENT_CGPREL_HI;
   case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I:
   case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE:
     return RE_CHERIOT1_COMPARTMENT_CGPREL_LO;
   case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I:
     return RE_RISCV_PC_INDIRECT;
@@ -575,16 +587,14 @@ void RISCV::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     int64_t hi = SignExtend64(val + 0x800, bits) >> 12;
     checkInt(ctx, loc, hi, 20, rel);
     if (isInt<20>(hi)) {
-      relocateNoSym(loc,
-                    ctx.arg.isCheriot
-                        ? INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI
-                        : R_RISCV_PCREL_HI20,
-                    val);
-      relocateNoSym(loc + 4,
-                    ctx.arg.isCheriot
-                        ? INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I
-                        : R_RISCV_PCREL_LO12_I,
-                    val);
+      RelType hiType = R_RISCV_PCREL_HI20;
+      RelType loType = R_RISCV_PCREL_LO12_I;
+      if (ctx.arg.isCheriot) {
+        hiType = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
+        loType = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I;
+      }
+      relocateNoSym(loc, hiType, val);
+      relocateNoSym(loc + 4, loType, val);
     }
     return;
   }
@@ -725,7 +735,8 @@ void RISCV::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     else
       write32le(loc + 4, val);
     break;
-  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I: {
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE: {
     checkInt(ctx, loc, val, 12, rel);
     write32le(loc, (read32le(loc) & 0x000fffff) | (val << 20));
     break;
@@ -746,7 +757,8 @@ void RISCV::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     checkUInt(ctx, loc, val, 12, rel);
     write32le(loc, (read32le(loc) & 0x000fffff) | (val << 20));
     break;
-  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S: {
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE: {
     // Stores have their immediate fields split because RISC-V prematurely
     // optimises for small pipelines with no FPU.
     uint32_t insn = read32le(loc) & 0x1fff07f;
@@ -1114,8 +1126,8 @@ static void relaxHi20Lo12(Ctx &ctx, const InputSection &sec, size_t i,
 // Relax auicgp + cincoffset/memop to cincoffset/memop cgp
 static void relaxCGP(Ctx &ctx, const InputSection &sec, size_t i, uint64_t loc,
                      Relocation &r, uint32_t &remove) {
-  uint64_t hival =
-      getBiasedCGPOffset(ctx, *r.sym) - getBiasedCGPOffsetLo12(ctx, *r.sym);
+  uint64_t hival = getBiasedCGPOffset(ctx, *r.sym, r.addend) -
+                   getBiasedCGPOffsetLo12(ctx, *r.sym, r.addend);
 
   if (hival != 0) {
     if (!ctx.shouldRelaxAuicgpToCapTable)
@@ -1143,14 +1155,24 @@ static void relaxCGP(Ctx &ctx, const InputSection &sec, size_t i, uint64_t loc,
       sec.relaxAux->writes.push_back(clc);
       break;
     }
-    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I:
-    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S: {
+    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I: {
       // CLW rd, ra, lo(sym+off) -> CLW rd, ra, off
       sec.relaxAux->relocTypes[i] = R_RISCV_32;
       uint32_t insn = read32le(sec.content().data() + r.offset);
-      int32_t addend = r.addend;
+      uint32_t addend = r.addend;
       addend <<= 20;
       insn |= addend;
+      sec.relaxAux->writes.push_back(insn);
+      break;
+    }
+    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S: {
+      // CSW rd, ra, lo(sym+off) -> CSW rd, ra, off
+      sec.relaxAux->relocTypes[i] = R_RISCV_32;
+      uint32_t insn = read32le(sec.content().data() + r.offset);
+      uint32_t addend = r.addend;
+      // S-type instructions split the immediate into two fields.
+      insn |= (addend >> 5) << 25;
+      insn |= (addend & 0x1F) << 7;
       sec.relaxAux->writes.push_back(insn);
       break;
     }
@@ -1170,7 +1192,8 @@ static void relaxCGP(Ctx &ctx, const InputSection &sec, size_t i, uint64_t loc,
     remove = 4;
     break;
   }
-  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I: {
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE: {
     // cincoffset/load rd, cs1, %lo(x) => cincoffset/load rd, cgp, %lo(x)
     sec.relaxAux->relocTypes[i] = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I;
     insn = (insn & ~(31 << 15)) | (3 << 15);
@@ -1178,6 +1201,7 @@ static void relaxCGP(Ctx &ctx, const InputSection &sec, size_t i, uint64_t loc,
     break;
   }
   case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S:
+  case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE:
     // store cs2, cs1, %lo(x) => store cs2, cgp, %lo(x)
     sec.relaxAux->relocTypes[i] = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S;
     insn = (insn & ~(31 << 15)) | (3 << 15);
@@ -1260,6 +1284,8 @@ static bool relax(Ctx &ctx, int pass, InputSection &sec) {
     case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_DATA_HI:
     case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I:
     case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S:
+    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE:
+    case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE:
       if (relaxable(relocs, i))
         relaxCGP(ctx, sec, i, loc, r, remove);
       break;
@@ -1448,6 +1474,67 @@ bool RISCV::synthesizeAlign(uint64_t &dot, InputSection *sec) {
   return synthesizeAlignAux<ELF32LE>(dot, sec);
 }
 
+// Return (creating it if necessary) the GOT that holds captable entries for
+// out-of-range CGP-relative accesses from `sec`.
+//
+// For compartment links, and by default, the GOT is appended to the end of the
+// output section containing `sec`, so that it is within PCC bounds. The safety
+// of this depends on the fact that the CHERIoT compartment linkage model does
+// not permit any relative relocations across compartment boundaries. Otherwise
+// adding this section could potentially invalidate earlier relocations.
+//
+// For non-compartment (e.g. bare-metal) links, the linker script may instead
+// provide a `.got` output section, in which case the GOT is placed at the end
+// of it. This allows the GOT to live in memory that the startup code can write
+// capabilities to (e.g. tagged SRAM), when the code itself is in memory that it
+// cannot write to (e.g. execute-in-place flash). The output section must be
+// kept even if empty, for example with a symbol assignment, and the code must
+// run with a PCC whose bounds cover it.
+static GotSection *getCheriotCapTableGot(Ctx &ctx, InputSection &sec) {
+  OutputSection *osec = nullptr;
+  InputSectionDescription *isd = nullptr;
+
+  if (!ctx.arg.compartment) {
+    for (OutputSection *os : ctx.outputSections) {
+      if (os->name != ".got")
+        continue;
+      for (SectionCommand *cmd : os->commands)
+        if (auto *d = dyn_cast<InputSectionDescription>(cmd))
+          isd = d;
+      if (isd)
+        osec = os;
+      break;
+    }
+  }
+
+  if (!isd) {
+    osec = sec.getOutputSection();
+    for (SectionCommand *cmd : osec->commands) {
+      auto *d = dyn_cast<InputSectionDescription>(cmd);
+      if (d && llvm::is_contained(d->sections, &sec)) {
+        isd = d;
+        break;
+      }
+    }
+  }
+
+  if (!isd)
+    return nullptr;
+
+  // Reuse a captable GOT created by an earlier rewrite, but never the regular
+  // synthetic GOT, which has already been finalized.
+  auto *got = isd->sections.empty()
+                  ? nullptr
+                  : dyn_cast<GotSection>(isd->sections.back());
+  if (!got || got == ctx.in.got.get()) {
+    got = make<GotSection>(ctx);
+    ctx.inputSections.push_back(got);
+    isd->sections.push_back(got);
+    osec->commitSection(got);
+  }
+  return got;
+}
+
 void RISCV::finalizeRelax(int passes) const {
   llvm::TimeTraceScope timeScope("Finalize RISC-V relaxation");
   Log(ctx) << "relaxation passes: " << passes;
@@ -1545,47 +1632,31 @@ void RISCV::finalizeRelax(int passes) const {
               skip = 4;
               write32le(p, aux.writes[writesIdx++]);
 
-              for (auto *cmd : sec->getOutputSection()->commands) {
-                auto *isd = dyn_cast<InputSectionDescription>(cmd);
-                if (!isd)
-                  continue;
-                if (std::find(isd->sections.begin(), isd->sections.end(),
-                              sec) == isd->sections.end())
-                  continue;
-
-                // Create a GOT at the end of our OutputSection. The safety of
-                // this depends on the fact that the CHERIoT compartment linkage
-                // model does not permit any relative relocations across
-                // compartment boundaries. Otherwise adding this section could
-                // potentially invalidate earlier relocations.
-                auto *got = dyn_cast<GotSection>(isd->sections.back());
-                if (!got) {
-                  got = make<GotSection>(ctx);
-                  ctx.inputSections.push_back(got);
-                  isd->sections.push_back(got);
-                  sec->getOutputSection()->commitSection(got);
-                }
-
-                uint64_t gotOff = got->addEntry(*r.sym);
-                // FIXME: This is sketchy, but I don't know another solution.
-                got->finalizeContents();
-
-                // Construct the GOT entry for the symbol we need to access.
-                // FIXME: Deduplicate?
-                ctx.mainPart->capRelocs->addReloc(*got, gotOff, *r.sym, 0,
-                                                  R_ABS_CAP,
-                                                  *ctx.target->symbolicCapRel);
-                ctx.mainPart->capRelocs->finalizeContents();
-
-                // Construct an anonymous symbol pointing to the GOT
-                r.sym = addSyntheticLocal(ctx, "", STT_NOTYPE, 0, 0, *got);
-                r.sym->used = true;
-                r.addend = gotOff;
-                r.type = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
-                r.expr = R_PC;
-
+              GotSection *got = getCheriotCapTableGot(ctx, *sec);
+              if (!got) {
+                Err(ctx) << sec << ": cannot find a location for the CHERIoT "
+                         << "captable needed by an out-of-range "
+                         << "CGP-relative access to " << r.sym;
                 break;
               }
+
+              uint64_t gotOff = got->addEntry(*r.sym);
+              // FIXME: This is sketchy, but I don't know another solution.
+              got->finalizeContents();
+
+              // Construct the GOT entry for the symbol we need to access.
+              // FIXME: Deduplicate?
+              ctx.mainPart->capRelocs->addReloc(*got, gotOff, *r.sym, 0,
+                                                R_ABS_CAP,
+                                                *ctx.target->symbolicCapRel);
+              ctx.mainPart->capRelocs->finalizeContents();
+
+              // Construct an anonymous symbol pointing to the GOT
+              r.sym = addSyntheticLocal(ctx, "", STT_NOTYPE, 0, 0, *got);
+              r.sym->used = true;
+              r.addend = gotOff;
+              r.type = INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_HI;
+              r.expr = R_PC;
             }
             break;
           case INTERNAL_RISCV_CHERIOT1_COMPARTMENT_PCCREL_LO_I: {
@@ -2013,6 +2084,14 @@ static bool rewriteCheriotLowRelocs(Ctx &ctx, InputSectionBase &sec) {
       // Update our relocation to point to the target thing.
       r.sym = target->sym;
       r.addend = target->addend;
+      // A CGP-relative CODE_HI (e.g. read-only-looking data that ended up in
+      // the CGP region, such as .data.rel.ro) has no padding NOP, so this LO
+      // must not be rewritten for a captable load: the AUICGP stays, and
+      // needs the real low bits of the offset.
+      if (target->type == INTERNAL_RISCV_CHERIOT1_COMPARTMENT_CODE_HI)
+        r.type = r.type == INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S
+                     ? INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_S_NOCAPTABLE
+                     : INTERNAL_RISCV_CHERIOT1_COMPARTMENT_LO_I_NOCAPTABLE;
     }
   }
   return modified;
